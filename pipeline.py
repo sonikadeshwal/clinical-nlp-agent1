@@ -21,7 +21,11 @@ from dateutil import parser as dparser
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+# Groq retired llama-3.3-70b-versatile (Aug 2026). Models are tried in this order;
+# set GROQ_MODEL to force a specific one first.
+GROQ_MODELS = [m for m in [os.getenv("GROQ_MODEL", "").strip(), "openai/gpt-oss-120b",
+                           "qwen/qwen3.6-27b", "openai/gpt-oss-20b"] if m]
+GROQ_MODEL = GROQ_MODELS[0]
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 
@@ -77,38 +81,72 @@ def _ollama_chat(system, prompt, json_mode, max_tokens):
         return json.loads(r.read().decode("utf-8"))["message"]["content"]
 
 
+_active_model = None  # the Groq model that last worked
+
+
+def _is_model_missing(e):
+    msg = str(e).lower()
+    return "model_not_found" in msg or "does not exist" in msg or "decommissioned" in msg or "error code: 404" in msg
+
+
+def _strip_thinking(text):
+    return re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+
+
+def _groq_chat(client, model, system, prompt, json_mode, max_tokens):
+    kw = dict(
+        model=model,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        temperature=0.1,
+        max_tokens=max_tokens,
+    )
+    if model.startswith("openai/gpt-oss"):
+        kw["extra_body"] = {"reasoning_effort": "low"}  # keep reasoning short, saves tokens
+        kw["max_tokens"] = max_tokens + 1500             # reasoning tokens count toward the limit
+    if json_mode:
+        kw["response_format"] = {"type": "json_object"}
+    out = _strip_thinking(client.chat.completions.create(**kw).choices[0].message.content)
+    if not out:
+        raise ValueError("Empty reply from model.")
+    return out
+
+
 def llm(system, prompt, json_mode=False, max_tokens=1500, retries=4):
+    global _active_model
     backend = os.getenv("LLM_BACKEND", "groq").lower()
-    model = OLLAMA_MODEL if backend == "ollama" else GROQ_MODEL
-    ck = hashlib.sha256(f"{backend}|{model}|{system}|{prompt}|{json_mode}".encode()).hexdigest()
+    label = OLLAMA_MODEL if backend == "ollama" else GROQ_MODEL
+    ck = hashlib.sha256(f"{backend}|{label}|{system}|{prompt}|{json_mode}".encode()).hexdigest()
     if ck in _cache:
         return _cache[ck]
 
-    client = get_client() if backend != "ollama" else None  # fails fast if key missing
-    last = None
-    for attempt in range(retries):
-        try:
-            if backend == "ollama":
+    if backend == "ollama":
+        last = None
+        for attempt in range(retries):
+            try:
                 out = _ollama_chat(system, prompt, json_mode, max_tokens)
-            else:
-                kw = dict(
-                    model=GROQ_MODEL,
-                    messages=[
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": prompt},
-                    ],
-                    temperature=0.1,
-                    max_tokens=max_tokens,
-                )
-                if json_mode:
-                    kw["response_format"] = {"type": "json_object"}
-                out = client.chat.completions.create(**kw).choices[0].message.content or ""
-            _cache[ck] = out
-            return out
-        except Exception as e:  # rate limit, network, etc.
-            last = e
-            time.sleep(3 * (attempt + 1))
-    raise RuntimeError(f"LLM request failed after {retries} tries: {last}")
+                _cache[ck] = out
+                return out
+            except Exception as e:
+                last = e
+                time.sleep(3 * (attempt + 1))
+        raise RuntimeError(f"LLM request failed after {retries} tries: {last}")
+
+    client = get_client()  # fails fast if the key is missing
+    models = ([_active_model] if _active_model else []) + [m for m in GROQ_MODELS if m != _active_model]
+    last = None
+    for model in models:
+        for attempt in range(retries):
+            try:
+                out = _groq_chat(client, model, system, prompt, json_mode, max_tokens)
+                _active_model = model
+                _cache[ck] = out
+                return out
+            except Exception as e:
+                last = e
+                if _is_model_missing(e):
+                    break  # this model is gone, try the next one
+                time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"LLM request failed: {last}")
 
 
 def parse_json(s):
