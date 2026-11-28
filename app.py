@@ -70,7 +70,7 @@ with st.sidebar:
         key = st.text_input("Groq API key", type="password", help="Free key from console.groq.com")
         if key:
             os.environ["GROQ_API_KEY"] = key.strip()
-    st.caption(f"Model: {pipeline.GROQ_MODEL}")
+    st.caption("LLM: Groq (free tier)")
     st.caption("Codes are retrieved from the ICD-10-CM list first, so the model cannot invent codes.")
 
 st.title("🩺 Clinical NLP Agent")
